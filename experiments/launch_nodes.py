@@ -10,9 +10,9 @@ from gello.zmq_core.robot_node import ZMQServerRobot
 @dataclass
 class Args:
     robot: str = "xarm"
-    robot_port: int = 6001
-    hostname: str = "127.0.0.1"
-    robot_ip: str = "192.168.1.10"
+    robot_port: int = 30004
+    hostname: str = "192.168.1.103"
+    robot_ip: str = "192.168.1.9"
 
 
 def launch_robot_server(args: Args):
@@ -21,7 +21,7 @@ def launch_robot_server(args: Args):
         MENAGERIE_ROOT: Path = (
             Path(__file__).parent.parent / "third_party" / "mujoco_menagerie"
         )
-        xml = MENAGERIE_ROOT / "universal_robots_ur5e" / "ur5e.xml"
+        xml = MENAGERIE_ROOT / "universal_robots_ur10e" / "ur10e.xml"
         gripper_xml = MENAGERIE_ROOT / "robotiq_2f85" / "2f85.xml"
         from gello.robots.sim_robot import MujocoRobotServer
 

@@ -8,7 +8,7 @@ from gello.robots.robot import Robot
 class URRobot(Robot):
     """A class representing a UR robot."""
 
-    def __init__(self, robot_ip: str = "192.168.1.10", no_gripper: bool = False):
+    def __init__(self, robot_ip: str = "192.168.1.9", no_gripper: bool = False):
         import rtde_control
         import rtde_receive
 
@@ -21,12 +21,13 @@ class URRobot(Robot):
 
         self.r_inter = rtde_receive.RTDEReceiveInterface(robot_ip)
         if not no_gripper:
-            from gello.robots.robotiq_gripper import RobotiqGripper
-
+            # from gello.robots.robotiq_gripper import RobotiqGripper
+            from gello.robots.py_robotiq_gripper import RobotiqGripper
+            
             self.gripper = RobotiqGripper()
-            self.gripper.connect(hostname=robot_ip, port=63352)
+            self.gripper.connect("/dev/ttyUSB0")
             print("gripper connected")
-            # gripper.activate()
+            # self.gripper.activate()
 
         [print("connect") for _ in range(4)]
 
