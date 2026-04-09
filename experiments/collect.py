@@ -16,6 +16,8 @@ from gello.utils.control_utils import move_to_start_position
 from gello.utils.launch_utils import instantiate_from_dict
 from gello.zmq_core.robot_node import ZMQClientRobot
 
+UR10E_RESET_JOINTS_DEG = [0, -90, -90, -90, 90, -90]
+
 
 @dataclass
 class Args:
@@ -252,6 +254,27 @@ def _clip_and_scale_action(
     return current_joints + delta
 
 
+def _maybe_apply_robot_reset_joints(env: RobotEnv, args: Args) -> None:
+    if args.start_joints is None and args.robot_type == "ur10e":
+        args.start_joints = np.deg2rad(UR10E_RESET_JOINTS_DEG).astype(np.float32)
+
+    if args.start_joints is None:
+        return
+
+    reset_joints = np.asarray(args.start_joints, dtype=np.float32)
+    curr_joints = np.asarray(env.get_obs()["joint_positions"], dtype=np.float32)
+    if reset_joints.shape != curr_joints.shape:
+        return
+
+    max_delta = float(np.abs(curr_joints - reset_joints).max())
+    steps = min(int(max_delta / 0.01), 100)
+    if steps <= 0:
+        return
+
+    for jnt in np.linspace(curr_joints, reset_joints, steps):
+        env.step(jnt.astype(np.float32))
+
+
 def main(args: Args) -> None:
     if args.mock:
         robot_client = PrintRobot(8, dont_print=True)
@@ -259,6 +282,8 @@ def main(args: Args) -> None:
         robot_client = ZMQClientRobot(port=args.robot_port, host=args.hostname)
 
     env = RobotEnv(robot_client, control_rate_hz=args.hz, camera_dict={})
+
+    _maybe_apply_robot_reset_joints(env, args)
 
     agent_cfg = _build_agent_cfg(args, robot_client.num_dofs())
     agent = cast(Agent, instantiate_from_dict(agent_cfg))
