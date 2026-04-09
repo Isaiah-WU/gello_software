@@ -148,7 +148,7 @@ def _build_preview_frame(
     )
     cv2.putText(
         preview,
-        "Keys: s=start/stop  d=discard  q=quit",
+        "Keys: r=record  s=save  x=reset  d=discard  q=quit",
         (10, 90),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.55,
@@ -258,21 +258,35 @@ def _maybe_apply_robot_reset_joints(env: RobotEnv, args: Args) -> None:
     if args.start_joints is None and args.robot_type == "ur10e":
         args.start_joints = np.deg2rad(UR10E_RESET_JOINTS_DEG).astype(np.float32)
 
-    if args.start_joints is None:
-        return
+    _move_robot_to_reset_joints(env, args.start_joints)
 
-    reset_joints = np.asarray(args.start_joints, dtype=np.float32)
+
+def _move_robot_to_reset_joints(
+    env: RobotEnv, start_joints: Optional[np.ndarray | Tuple[float, ...]]
+) -> bool:
+    if start_joints is None:
+        return False
+
+    reset_joints = np.asarray(start_joints, dtype=np.float32)
     curr_joints = np.asarray(env.get_obs()["joint_positions"], dtype=np.float32)
     if reset_joints.shape != curr_joints.shape:
-        return
+        return False
 
     max_delta = float(np.abs(curr_joints - reset_joints).max())
     steps = min(int(max_delta / 0.01), 100)
     if steps <= 0:
-        return
+        return True
 
     for jnt in np.linspace(curr_joints, reset_joints, steps):
         env.step(jnt.astype(np.float32))
+
+    return True
+
+
+def _should_run_agent_start_motion(args: Args) -> bool:
+    if args.agent == "gello" and args.start_joints is not None:
+        return False
+    return True
 
 
 def main(args: Args) -> None:
@@ -288,10 +302,17 @@ def main(args: Args) -> None:
     agent_cfg = _build_agent_cfg(args, robot_client.num_dofs())
     agent = cast(Agent, instantiate_from_dict(agent_cfg))
 
-    moved = move_to_start_position(env, agent, max_delta=args.max_joint_delta, steps=25)
-    if not moved:
-        print("Failed to move to start position safely; exiting.")
-        return
+    if _should_run_agent_start_motion(args):
+        moved = move_to_start_position(
+            env, agent, max_delta=args.max_joint_delta, steps=25
+        )
+        if not moved:
+            print("Failed to move to start position safely; exiting.")
+            return
+    else:
+        print(
+            "Skipping agent-based start-position check because explicit start_joints reset was applied."
+        )
 
     if args.camera_device_id is None:
         device_ids = get_device_ids()
@@ -316,7 +337,9 @@ def main(args: Args) -> None:
     buffers = _reset_episode_buffers()
 
     print("\nCollector started.")
-    print("Press 's' to start/stop recording an episode.")
+    print("Press 'r' to start recording an episode.")
+    print("Press 's' to save the current episode.")
+    print("Press 'x' to reset the robot to its start position.")
     print("Press 'd' to discard the current in-memory episode.")
     print("Press 'q' to quit.")
 
@@ -357,31 +380,38 @@ def main(args: Args) -> None:
             cv2.imshow("collect_rgbd", frame)
 
             key = cv2.waitKey(1) & 0xFF
-            if key == ord("s"):
+            if key == ord("r"):
                 if not recording:
                     recording = True
                     buffers = _reset_episode_buffers()
                     print(f"[Episode {episode_id}] recording started.")
                 else:
+                    print(f"[Episode {episode_id}] already recording.")
+
+            elif key == ord("s"):
+                if not recording:
+                    print("No active recording to save.")
+                elif len(buffers["rgbs"]) == 0:
                     recording = False
-                    if len(buffers["rgbs"]) == 0:
-                        print(f"[Episode {episode_id}] no frames recorded; skipped save.")
-                    else:
-                        save_path = _save_episode_hdf5(
-                            save_dir=save_dir,
-                            episode_id=episode_id,
-                            rgbs=buffers["rgbs"],
-                            depths=buffers["depths"],
-                            qpos=buffers["qpos"],
-                            gripper=buffers["gripper"],
-                            actions=buffers["actions"],
-                            timestamps=buffers["timestamps"],
-                            args=args,
-                        )
-                        print(
-                            f"[Episode {episode_id}] saved {len(buffers['rgbs'])} frames to {save_path}"
-                        )
-                        episode_id += 1
+                    buffers = _reset_episode_buffers()
+                    print(f"[Episode {episode_id}] no frames recorded; skipped save.")
+                else:
+                    recording = False
+                    save_path = _save_episode_hdf5(
+                        save_dir=save_dir,
+                        episode_id=episode_id,
+                        rgbs=buffers["rgbs"],
+                        depths=buffers["depths"],
+                        qpos=buffers["qpos"],
+                        gripper=buffers["gripper"],
+                        actions=buffers["actions"],
+                        timestamps=buffers["timestamps"],
+                        args=args,
+                    )
+                    print(
+                        f"[Episode {episode_id}] saved {len(buffers['rgbs'])} frames to {save_path}"
+                    )
+                    episode_id += 1
                     buffers = _reset_episode_buffers()
 
             elif key == ord("d"):
@@ -392,6 +422,14 @@ def main(args: Args) -> None:
                     print(f"[Episode {episode_id}] discarded {dropped} frames.")
                 else:
                     print("No in-progress episode to discard.")
+
+            elif key == ord("x"):
+                reset_ok = _move_robot_to_reset_joints(env, args.start_joints)
+                if reset_ok:
+                    obs = env.get_obs()
+                    print("Robot reset to start position.")
+                else:
+                    print("Reset unavailable because no valid start_joints are configured.")
 
             elif key == ord("q"):
                 if recording and len(buffers["rgbs"]) > 0:
