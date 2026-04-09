@@ -1,0 +1,393 @@
+import datetime
+import glob
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, cast
+
+import h5py
+import numpy as np
+import tyro
+
+from gello.cameras.realsense_camera import RealSenseCamera, get_device_ids
+from gello.agents.agent import Agent
+from gello.env import RobotEnv
+from gello.robots.robot import PrintRobot
+from gello.utils.control_utils import move_to_start_position
+from gello.utils.launch_utils import instantiate_from_dict
+from gello.zmq_core.robot_node import ZMQClientRobot
+
+
+@dataclass
+class Args:
+    agent: str = "none"
+    robot_port: int = 30004
+    hostname: str = "192.168.1.103"
+    robot_type: Optional[str] = None
+    hz: int = 30
+    start_joints: Optional[Tuple[float, ...]] = None
+
+    gello_port: Optional[str] = None
+    mock: bool = False
+    verbose: bool = False
+
+    path_to_save: str = "~/bc_data"
+    scale: float = 1.0
+    max_joint_delta: float = 0.05
+
+    camera_device_id: Optional[str] = None
+    camera_flip: bool = False
+
+    def __post_init__(self):
+        if self.start_joints is not None:
+            self.start_joints = np.asarray(self.start_joints, dtype=np.float32)
+
+
+def _build_agent_cfg(args: Args, robot_num_dofs: int) -> Dict[str, Any]:
+    if args.agent == "gello":
+        gello_port = args.gello_port
+        if gello_port is None:
+            usb_ports = glob.glob(
+                "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTB2QCX0-if00-port0"
+            )
+            print(f"Found {len(usb_ports)} gello ports")
+            if len(usb_ports) > 0:
+                gello_port = usb_ports[0]
+                print(f"Using gello port: {gello_port}")
+            else:
+                raise ValueError(
+                    "No gello port found, please specify --gello-port or plug in gello"
+                )
+
+        return {
+            "_target_": "gello.agents.gello_agent.GelloAgent",
+            "port": gello_port,
+            "start_joints": args.start_joints,
+        }
+
+    if args.agent == "quest":
+        return {
+            "_target_": "gello.agents.quest_agent.SingleArmQuestAgent",
+            "robot_type": args.robot_type,
+            "which_hand": "l",
+        }
+
+    if args.agent == "spacemouse":
+        return {
+            "_target_": "gello.agents.spacemouse_agent.SpacemouseAgent",
+            "robot_type": args.robot_type,
+            "verbose": args.verbose,
+        }
+
+    if args.agent in {"dummy", "none"}:
+        return {
+            "_target_": "gello.agents.agent.DummyAgent",
+            "num_dofs": robot_num_dofs,
+        }
+
+    raise ValueError(f"Invalid agent name: {args.agent}")
+
+
+def _prepare_depth_vis(depth: np.ndarray) -> np.ndarray:
+    import cv2
+
+    depth_2d = depth.squeeze(-1).astype(np.float32)
+    finite_mask = np.isfinite(depth_2d)
+    if not finite_mask.any():
+        normalized = np.zeros_like(depth_2d, dtype=np.uint8)
+    else:
+        valid_depth = depth_2d[finite_mask]
+        depth_min = np.percentile(valid_depth, 2)
+        depth_max = np.percentile(valid_depth, 98)
+        if depth_max <= depth_min:
+            depth_max = depth_min + 1.0
+        clipped = np.clip(depth_2d, depth_min, depth_max)
+        normalized = ((clipped - depth_min) / (depth_max - depth_min) * 255).astype(
+            np.uint8
+        )
+
+    return cv2.applyColorMap(normalized, cv2.COLORMAP_TURBO)
+
+
+def _build_preview_frame(
+    rgb: np.ndarray,
+    depth: np.ndarray,
+    recording: bool,
+    frame_count: int,
+    episode_id: int,
+) -> np.ndarray:
+    import cv2
+
+    depth_vis = _prepare_depth_vis(depth)
+    rgb_bgr = rgb[:, :, ::-1]
+    preview = np.hstack([rgb_bgr, depth_vis])
+
+    mode_text = "REC" if recording else "IDLE"
+    mode_color = (0, 0, 255) if recording else (0, 200, 0)
+
+    cv2.putText(
+        preview,
+        f"Mode: {mode_text}",
+        (10, 30),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        mode_color,
+        2,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        preview,
+        f"Episode: {episode_id}  Frames: {frame_count}",
+        (10, 60),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        preview,
+        "Keys: s=start/stop  d=discard  q=quit",
+        (10, 90),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (255, 255, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    return preview
+
+
+def _next_episode_id(save_dir: Path) -> int:
+    existing = sorted(save_dir.glob("episode_*.hdf5"))
+    if not existing:
+        return 0
+
+    ids = []
+    for episode_file in existing:
+        stem = episode_file.stem
+        try:
+            ids.append(int(stem.split("_")[-1]))
+        except ValueError:
+            continue
+    return (max(ids) + 1) if ids else 0
+
+
+def _action_to_qpos_gripper(action: np.ndarray, obs: Dict[str, Any]) -> np.ndarray:
+    action_vec = np.asarray(action, dtype=np.float32).reshape(-1)
+    if action_vec.size >= 8:
+        return np.concatenate([action_vec[:7], action_vec[7:8]], axis=0)
+
+    qpos = np.zeros(7, dtype=np.float32)
+    qpos[: min(7, action_vec.size)] = action_vec[:7]
+
+    gripper = np.asarray(obs.get("gripper_position", 0.0), dtype=np.float32).reshape(-1)
+    gripper_val = gripper[0] if gripper.size > 0 else np.float32(0.0)
+    return np.concatenate([qpos, np.array([gripper_val], dtype=np.float32)], axis=0)
+
+
+def _save_episode_hdf5(
+    save_dir: Path,
+    episode_id: int,
+    rgbs: List[np.ndarray],
+    depths: List[np.ndarray],
+    qpos: List[np.ndarray],
+    gripper: List[np.ndarray],
+    actions: List[np.ndarray],
+    timestamps: List[float],
+    args: Args,
+) -> Path:
+    save_path = save_dir / f"episode_{episode_id}.hdf5"
+
+    with h5py.File(save_path, "w") as f:
+        f.attrs["created_at"] = datetime.datetime.now().isoformat()
+        f.attrs["agent"] = args.agent
+        f.attrs["hz"] = args.hz
+        f.attrs["scale"] = args.scale
+
+        obs_group = f.create_group("observations")
+        obs_group.create_dataset(
+            "rgb",
+            data=np.stack(rgbs, axis=0).astype(np.uint8),
+            compression="gzip",
+            compression_opts=4,
+        )
+        obs_group.create_dataset(
+            "depth",
+            data=np.stack(depths, axis=0).astype(np.uint16),
+            compression="gzip",
+            compression_opts=4,
+        )
+        obs_group.create_dataset("qpos", data=np.stack(qpos, axis=0).astype(np.float32))
+        obs_group.create_dataset(
+            "gripper", data=np.stack(gripper, axis=0).astype(np.float32)
+        )
+
+        f.create_dataset("actions", data=np.stack(actions, axis=0).astype(np.float32))
+        f.create_dataset("timestamps", data=np.asarray(timestamps, dtype=np.float64))
+
+    return save_path
+
+
+def _reset_episode_buffers() -> Dict[str, List[Any]]:
+    return {
+        "rgbs": [],
+        "depths": [],
+        "qpos": [],
+        "gripper": [],
+        "actions": [],
+        "timestamps": [],
+    }
+
+
+def _clip_and_scale_action(
+    raw_action: np.ndarray,
+    current_joints: np.ndarray,
+    scale: float,
+    max_joint_delta: float,
+) -> np.ndarray:
+    delta = (raw_action - current_joints) * scale
+    max_delta = np.abs(delta).max() if delta.size > 0 else 0.0
+    if max_delta > max_joint_delta:
+        delta = delta / max_delta * max_joint_delta
+    return current_joints + delta
+
+
+def main(args: Args) -> None:
+    if args.mock:
+        robot_client = PrintRobot(8, dont_print=True)
+    else:
+        robot_client = ZMQClientRobot(port=args.robot_port, host=args.hostname)
+
+    env = RobotEnv(robot_client, control_rate_hz=args.hz, camera_dict={})
+
+    agent_cfg = _build_agent_cfg(args, robot_client.num_dofs())
+    agent = cast(Agent, instantiate_from_dict(agent_cfg))
+
+    moved = move_to_start_position(env, agent, max_delta=args.max_joint_delta, steps=25)
+    if not moved:
+        print("Failed to move to start position safely; exiting.")
+        return
+
+    if args.camera_device_id is None:
+        device_ids = get_device_ids()
+        if len(device_ids) == 0:
+            raise RuntimeError("No RealSense devices found on host machine.")
+        camera_device_id = device_ids[0]
+        print(f"Using first RealSense device: {camera_device_id}")
+    else:
+        camera_device_id = args.camera_device_id
+
+    camera = RealSenseCamera(device_id=camera_device_id, flip=args.camera_flip)
+
+    import cv2
+
+    cv2.namedWindow("collect_rgbd", cv2.WINDOW_NORMAL)
+
+    save_dir = Path(args.path_to_save).expanduser()
+    save_dir.mkdir(parents=True, exist_ok=True)
+
+    episode_id = _next_episode_id(save_dir)
+    recording = False
+    buffers = _reset_episode_buffers()
+
+    print("\nCollector started.")
+    print("Press 's' to start/stop recording an episode.")
+    print("Press 'd' to discard the current in-memory episode.")
+    print("Press 'q' to quit.")
+
+    try:
+        obs = env.get_obs()
+        while True:
+            raw_action = agent.act(obs)
+            current_joints = np.asarray(obs["joint_positions"], dtype=np.float32)
+            command = _clip_and_scale_action(
+                np.asarray(raw_action, dtype=np.float32),
+                current_joints,
+                args.scale,
+                args.max_joint_delta,
+            )
+            obs = env.step(command)
+
+            rgb, depth = camera.read()
+
+            if recording:
+                buffers["rgbs"].append(rgb.copy())
+                buffers["depths"].append(depth.copy())
+                buffers["qpos"].append(current_joints[:7].copy())
+                buffers["gripper"].append(
+                    np.asarray(obs.get("gripper_position", 0.0), dtype=np.float32)
+                    .reshape(-1)[:1]
+                    .copy()
+                )
+                buffers["actions"].append(_action_to_qpos_gripper(command, obs))
+                buffers["timestamps"].append(datetime.datetime.now().timestamp())
+
+            frame = _build_preview_frame(
+                rgb,
+                depth,
+                recording=recording,
+                frame_count=len(buffers["rgbs"]),
+                episode_id=episode_id,
+            )
+            cv2.imshow("collect_rgbd", frame)
+
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("s"):
+                if not recording:
+                    recording = True
+                    buffers = _reset_episode_buffers()
+                    print(f"[Episode {episode_id}] recording started.")
+                else:
+                    recording = False
+                    if len(buffers["rgbs"]) == 0:
+                        print(f"[Episode {episode_id}] no frames recorded; skipped save.")
+                    else:
+                        save_path = _save_episode_hdf5(
+                            save_dir=save_dir,
+                            episode_id=episode_id,
+                            rgbs=buffers["rgbs"],
+                            depths=buffers["depths"],
+                            qpos=buffers["qpos"],
+                            gripper=buffers["gripper"],
+                            actions=buffers["actions"],
+                            timestamps=buffers["timestamps"],
+                            args=args,
+                        )
+                        print(
+                            f"[Episode {episode_id}] saved {len(buffers['rgbs'])} frames to {save_path}"
+                        )
+                        episode_id += 1
+                    buffers = _reset_episode_buffers()
+
+            elif key == ord("d"):
+                if recording or len(buffers["rgbs"]) > 0:
+                    recording = False
+                    dropped = len(buffers["rgbs"])
+                    buffers = _reset_episode_buffers()
+                    print(f"[Episode {episode_id}] discarded {dropped} frames.")
+                else:
+                    print("No in-progress episode to discard.")
+
+            elif key == ord("q"):
+                if recording and len(buffers["rgbs"]) > 0:
+                    print(
+                        f"[Episode {episode_id}] quitting without saving {len(buffers['rgbs'])} buffered frames."
+                    )
+                print("Quit requested.")
+                break
+
+    finally:
+        cv2.destroyAllWindows()
+        if hasattr(camera, "_pipeline"):
+            try:
+                camera._pipeline.stop()
+            except Exception:
+                pass
+
+
+def entrypoint() -> None:
+    main(tyro.cli(Args))
+
+
+if __name__ == "__main__":
+    entrypoint()
