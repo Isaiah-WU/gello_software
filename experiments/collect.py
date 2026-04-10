@@ -46,7 +46,7 @@ class Args:
     # Number of arm joints (gripper is excluded from delta clipping)
     arm_dofs: int = 6
     # Max joint delta per step when returning to start position (rad); smaller = slower
-    reset_joint_delta: float = 0.02
+    reset_joint_delta: float = 0.05
 
     def __post_init__(self):
         if self.start_joints is not None:
