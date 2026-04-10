@@ -1,5 +1,8 @@
 import datetime
 import glob
+import concurrent.futures
+import multiprocessing
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, cast
@@ -51,6 +54,13 @@ class Args:
     arm_dofs: int = 6
     # Max joint delta per step when returning to start position (rad); smaller = slower
     reset_joint_delta: float = 0.05
+
+    # Save episodes asynchronously to keep teleop responsive
+    async_save: bool = True
+    # Saving backend: thread or process (process is best effort; larger overhead)
+    save_backend: str = "thread"
+    # Max number of background saves allowed before blocking
+    max_pending_saves: int = 1
 
     def __post_init__(self):
         if self.start_joints is not None:
@@ -218,34 +228,88 @@ def _save_episode_hdf5(
     timestamps: List[float],
     args: Args,
 ) -> Path:
+    return _save_episode_hdf5_from_lists(
+        save_dir=save_dir,
+        episode_id=episode_id,
+        rgbs=rgbs,
+        depths=depths,
+        qpos=qpos,
+        gripper=gripper,
+        actions=actions,
+        timestamps=timestamps,
+        agent=args.agent,
+        hz=args.hz,
+        scale=args.scale,
+    )
+
+
+def _save_episode_hdf5_from_lists(
+    save_dir: Path,
+    episode_id: int,
+    rgbs: List[np.ndarray],
+    depths: List[np.ndarray],
+    qpos: List[np.ndarray],
+    gripper: List[np.ndarray],
+    actions: List[np.ndarray],
+    timestamps: List[float],
+    agent: str,
+    hz: int,
+    scale: float,
+) -> Path:
+    return _save_episode_hdf5_payload(
+        save_dir=save_dir,
+        episode_id=episode_id,
+        rgbs=np.stack(rgbs, axis=0).astype(np.uint8),
+        depths=np.stack(depths, axis=0).astype(np.uint16),
+        qpos=np.stack(qpos, axis=0).astype(np.float32),
+        gripper=np.stack(gripper, axis=0).astype(np.float32),
+        actions=np.stack(actions, axis=0).astype(np.float32),
+        timestamps=np.asarray(timestamps, dtype=np.float64),
+        agent=agent,
+        hz=hz,
+        scale=scale,
+    )
+
+
+def _save_episode_hdf5_payload(
+    save_dir: Path,
+    episode_id: int,
+    rgbs: np.ndarray,
+    depths: np.ndarray,
+    qpos: np.ndarray,
+    gripper: np.ndarray,
+    actions: np.ndarray,
+    timestamps: np.ndarray,
+    agent: str,
+    hz: int,
+    scale: float,
+) -> Path:
     save_path = save_dir / f"episode_{episode_id}.hdf5"
 
     with h5py.File(save_path, "w") as f:
         f.attrs["created_at"] = datetime.datetime.now().isoformat()
-        f.attrs["agent"] = args.agent
-        f.attrs["hz"] = args.hz
-        f.attrs["scale"] = args.scale
+        f.attrs["agent"] = agent
+        f.attrs["hz"] = hz
+        f.attrs["scale"] = scale
 
         obs_group = f.create_group("observations")
         obs_group.create_dataset(
             "rgb",
-            data=np.stack(rgbs, axis=0).astype(np.uint8),
+            data=rgbs,
             compression="gzip",
             compression_opts=4,
         )
         obs_group.create_dataset(
             "depth",
-            data=np.stack(depths, axis=0).astype(np.uint16),
+            data=depths,
             compression="gzip",
             compression_opts=4,
         )
-        obs_group.create_dataset("qpos", data=np.stack(qpos, axis=0).astype(np.float32))
-        obs_group.create_dataset(
-            "gripper", data=np.stack(gripper, axis=0).astype(np.float32)
-        )
+        obs_group.create_dataset("qpos", data=qpos)
+        obs_group.create_dataset("gripper", data=gripper)
 
-        f.create_dataset("actions", data=np.stack(actions, axis=0).astype(np.float32))
-        f.create_dataset("timestamps", data=np.asarray(timestamps, dtype=np.float64))
+        f.create_dataset("actions", data=actions)
+        f.create_dataset("timestamps", data=timestamps)
 
     return save_path
 
@@ -394,6 +458,20 @@ def main(args: Args) -> None:
     recording = False
     buffers = _reset_episode_buffers()
 
+    save_executor: Optional[concurrent.futures.Executor] = None
+    pending_saves: List[concurrent.futures.Future] = []
+    if args.async_save:
+        if args.save_backend == "process":
+            # Linux can use fork for lower overhead; macOS/Windows should use spawn.
+            start_method = "fork" if sys.platform.startswith("linux") else "spawn"
+            ctx = multiprocessing.get_context(start_method)
+            save_executor = concurrent.futures.ProcessPoolExecutor(
+                max_workers=1,
+                mp_context=ctx,
+            )
+        else:
+            save_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+
     print("\nCollector started.")
     print("  Robot holds start position until 'r' is pressed.")
     print("  r : start recording (enables teleoperation)")
@@ -488,20 +566,48 @@ def main(args: Args) -> None:
                     print(f"[Episode {episode_id}] no frames recorded; skipped save.")
                 else:
                     recording = False
-                    save_path = _save_episode_hdf5(
-                        save_dir=save_dir,
-                        episode_id=episode_id,
-                        rgbs=buffers["rgbs"],
-                        depths=buffers["depths"],
-                        qpos=buffers["qpos"],
-                        gripper=buffers["gripper"],
-                        actions=buffers["actions"],
-                        timestamps=buffers["timestamps"],
-                        args=args,
-                    )
-                    print(
-                        f"[Episode {episode_id}] saved {len(buffers['rgbs'])} frames to {save_path}"
-                    )
+                    if args.async_save and save_executor is not None:
+                        while len(pending_saves) >= max(1, args.max_pending_saves):
+                            done = [f for f in pending_saves if f.done()]
+                            if done:
+                                pending_saves = [f for f in pending_saves if not f.done()]
+                                break
+                            pending_saves[0].result()
+                            pending_saves = [f for f in pending_saves if not f.done()]
+
+                        future = save_executor.submit(
+                            _save_episode_hdf5_from_lists,
+                            save_dir,
+                            episode_id,
+                            buffers["rgbs"],
+                            buffers["depths"],
+                            buffers["qpos"],
+                            buffers["gripper"],
+                            buffers["actions"],
+                            buffers["timestamps"],
+                            args.agent,
+                            args.hz,
+                            args.scale,
+                        )
+                        pending_saves.append(future)
+                        print(
+                            f"[Episode {episode_id}] queued save of {len(buffers['rgbs'])} frames."
+                        )
+                    else:
+                        save_path = _save_episode_hdf5(
+                            save_dir=save_dir,
+                            episode_id=episode_id,
+                            rgbs=buffers["rgbs"],
+                            depths=buffers["depths"],
+                            qpos=buffers["qpos"],
+                            gripper=buffers["gripper"],
+                            actions=buffers["actions"],
+                            timestamps=buffers["timestamps"],
+                            args=args,
+                        )
+                        print(
+                            f"[Episode {episode_id}] saved {len(buffers['rgbs'])} frames to {save_path}"
+                        )
                     episode_id += 1
                     buffers = _reset_episode_buffers()
 
@@ -531,6 +637,10 @@ def main(args: Args) -> None:
                 break
 
     finally:
+        if save_executor is not None:
+            for future in pending_saves:
+                future.result()
+            save_executor.shutdown(wait=True)
         cv2.destroyAllWindows()
         if hasattr(camera, "_pipeline"):
             try:
