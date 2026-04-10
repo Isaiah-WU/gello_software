@@ -36,7 +36,11 @@ class Args:
 
     path_to_save: str = "~/bc_data"
     scale: float = 1.0
-    max_joint_delta: float = 0.05
+    max_joint_delta: float = 0.1
+    # Larger per-step delta for wrist rotation joints to make rotation follow faster
+    max_joint_delta_wrist: float = 0.2
+    # Indices (0-based) of arm joints treated as wrist/rotation joints
+    wrist_joint_ids: Tuple[int, ...] = (3, 4, 5)
 
     camera_device_id: Optional[str] = None
     camera_flip: bool = False
@@ -262,15 +266,21 @@ def _clip_and_scale_action(
     current_joints: np.ndarray,
     scale: float,
     max_joint_delta: float,
+    max_joint_delta_wrist: float,
+    wrist_joint_ids: Tuple[int, ...],
     arm_dofs: int = 6,
 ) -> np.ndarray:
     n = min(arm_dofs, len(raw_action), len(current_joints))
 
-    # Apply delta clipping only to arm joints, not to the gripper channel
+    # Apply delta clipping only to arm joints, not to the gripper channel.
+    # Allow higher per-step deltas for wrist joints to speed up rotation tracking.
     arm_delta = (raw_action[:n] - current_joints[:n]) * scale
-    max_delta = float(np.abs(arm_delta).max()) if arm_delta.size > 0 else 0.0
-    if max_delta > max_joint_delta:
-        arm_delta = arm_delta / max_delta * max_joint_delta
+    if arm_delta.size > 0:
+        per_joint_max = np.full(n, max_joint_delta, dtype=np.float32)
+        for jid in wrist_joint_ids:
+            if 0 <= jid < n:
+                per_joint_max[jid] = max_joint_delta_wrist
+        arm_delta = np.clip(arm_delta, -per_joint_max, per_joint_max)
 
     command = current_joints.copy()
     command[:n] = current_joints[:n] + arm_delta
@@ -412,6 +422,8 @@ def main(args: Args) -> None:
                     current_joints,
                     args.scale,
                     args.max_joint_delta,
+                    args.max_joint_delta_wrist,
+                    args.wrist_joint_ids,
                     arm_dofs=args.arm_dofs,
                 )
                 obs = env.step(command)
