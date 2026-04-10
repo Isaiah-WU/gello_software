@@ -16,7 +16,7 @@ from gello.utils.control_utils import move_to_start_position
 from gello.utils.launch_utils import instantiate_from_dict
 from gello.zmq_core.robot_node import ZMQClientRobot
 
-UR10E_RESET_JOINTS_DEG = [0, -90, -90, -90, 90, -90]
+UR10E_RESET_JOINTS_DEG = [0.00, -82.85, -122.92, -64.39, 90.26, -87.38]
 
 
 @dataclass
@@ -38,6 +38,11 @@ class Args:
 
     camera_device_id: Optional[str] = None
     camera_flip: bool = False
+
+    # UI display scale factor (does not affect recorded resolution)
+    ui_scale: float = 1.5
+    # Number of arm joints (gripper is excluded from delta clipping)
+    arm_dofs: int = 6
 
     def __post_init__(self):
         if self.start_joints is not None:
@@ -116,46 +121,53 @@ def _build_preview_frame(
     recording: bool,
     frame_count: int,
     episode_id: int,
+    ui_scale: float = 1.5,
 ) -> np.ndarray:
     import cv2
 
     depth_vis = _prepare_depth_vis(depth)
-    rgb_bgr = rgb[:, :, ::-1]
+    # Keep a clean copy for recording; work on a display copy
+    rgb_bgr = rgb[:, :, ::-1].copy()
     preview = np.hstack([rgb_bgr, depth_vis])
 
-    mode_text = "REC" if recording else "IDLE"
-    mode_color = (0, 0, 255) if recording else (0, 200, 0)
+    H, W = preview.shape[:2]
+
+    # Semi-transparent dark panel behind the status text
+    overlay = preview.copy()
+    panel_h = 108
+    cv2.rectangle(overlay, (0, 0), (W, panel_h), (18, 18, 18), thickness=-1)
+    cv2.addWeighted(overlay, 0.55, preview, 0.45, 0, preview)
+
+    # Thin accent line at the bottom of the panel
+    accent_color = (0, 60, 220) if recording else (0, 180, 60)
+    cv2.line(preview, (0, panel_h), (W, panel_h), accent_color, 2)
+
+    mode_text = "\u25cf REC" if recording else "\u25cb IDLE"
+    mode_color = (80, 80, 255) if recording else (80, 220, 80)
 
     cv2.putText(
-        preview,
-        f"Mode: {mode_text}",
-        (10, 30),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.8,
-        mode_color,
-        2,
-        cv2.LINE_AA,
+        preview, mode_text, (12, 32),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.88, mode_color, 2, cv2.LINE_AA,
     )
     cv2.putText(
         preview,
-        f"Episode: {episode_id}  Frames: {frame_count}",
-        (10, 60),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.6,
-        (255, 255, 255),
-        2,
-        cv2.LINE_AA,
+        f"Episode {episode_id}   |   Frames {frame_count}",
+        (12, 64),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (210, 210, 210), 1, cv2.LINE_AA,
     )
     cv2.putText(
         preview,
-        "Keys: r=record  s=save  x=reset  d=discard  q=quit",
-        (10, 90),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.55,
-        (255, 255, 255),
-        1,
-        cv2.LINE_AA,
+        "r=record  s=save  x=reset  d=discard  q=quit",
+        (12, 94),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.50, (160, 160, 160), 1, cv2.LINE_AA,
     )
+
+    # Scale the display window (recorded data stays at original resolution)
+    if ui_scale != 1.0:
+        new_w = max(1, int(W * ui_scale))
+        new_h = max(1, int(H * ui_scale))
+        preview = cv2.resize(preview, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+
     return preview
 
 
@@ -246,12 +258,24 @@ def _clip_and_scale_action(
     current_joints: np.ndarray,
     scale: float,
     max_joint_delta: float,
+    arm_dofs: int = 6,
 ) -> np.ndarray:
-    delta = (raw_action - current_joints) * scale
-    max_delta = np.abs(delta).max() if delta.size > 0 else 0.0
+    n = min(arm_dofs, len(raw_action), len(current_joints))
+
+    # Apply delta clipping only to arm joints, not to the gripper channel
+    arm_delta = (raw_action[:n] - current_joints[:n]) * scale
+    max_delta = float(np.abs(arm_delta).max()) if arm_delta.size > 0 else 0.0
     if max_delta > max_joint_delta:
-        delta = delta / max_delta * max_joint_delta
-    return current_joints + delta
+        arm_delta = arm_delta / max_delta * max_joint_delta
+
+    command = current_joints.copy()
+    command[:n] = current_joints[:n] + arm_delta
+
+    # Gripper: pass leader value through directly, clamped to [0, 1]
+    if len(raw_action) > n:
+        command[n:] = np.clip(raw_action[n:], 0.0, 1.0)
+
+    return command
 
 
 def _maybe_apply_robot_reset_joints(env: RobotEnv, args: Args) -> None:
@@ -353,6 +377,7 @@ def main(args: Args) -> None:
                 current_joints,
                 args.scale,
                 args.max_joint_delta,
+                arm_dofs=args.arm_dofs,
             )
             obs = env.step(command)
 
@@ -376,6 +401,7 @@ def main(args: Args) -> None:
                 recording=recording,
                 frame_count=len(buffers["rgbs"]),
                 episode_id=episode_id,
+                ui_scale=args.ui_scale,
             )
             cv2.imshow("collect_rgbd", frame)
 
