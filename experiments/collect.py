@@ -279,7 +279,8 @@ def _clip_and_scale_action(
 
 
 def _maybe_apply_robot_reset_joints(env: RobotEnv, args: Args) -> None:
-    if args.start_joints is None and args.robot_type == "ur10e":
+    # Always fall back to the default reset joints when none are given explicitly
+    if args.start_joints is None:
         args.start_joints = np.deg2rad(UR10E_RESET_JOINTS_DEG).astype(np.float32)
 
     _move_robot_to_reset_joints(env, args.start_joints)
@@ -351,7 +352,16 @@ def main(args: Args) -> None:
 
     import cv2
 
+    # Pre-read one frame to know the display dimensions before opening the window
+    _init_rgb, _init_depth = camera.read()
+    _init_frame = _build_preview_frame(
+        _init_rgb, _init_depth,
+        recording=False, frame_count=0, episode_id=0,
+        ui_scale=args.ui_scale,
+    )
     cv2.namedWindow("collect_rgbd", cv2.WINDOW_NORMAL)
+    cv2.resizeWindow("collect_rgbd", _init_frame.shape[1], _init_frame.shape[0])
+    del _init_rgb, _init_depth, _init_frame
 
     save_dir = Path(args.path_to_save).expanduser()
     save_dir.mkdir(parents=True, exist_ok=True)
@@ -420,7 +430,6 @@ def main(args: Args) -> None:
                 ui_scale=args.ui_scale,
             )
             cv2.imshow("collect_rgbd", frame)
-            cv2.resizeWindow("collect_rgbd", frame.shape[1], frame.shape[0])
 
             key = cv2.waitKey(1) & 0xFF
             if key == ord("r"):
