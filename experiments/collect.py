@@ -45,6 +45,8 @@ class Args:
     ui_scale: float = 2.0
     # Number of arm joints (gripper is excluded from delta clipping)
     arm_dofs: int = 6
+    # Max joint delta per step when returning to start position (rad); smaller = slower
+    reset_joint_delta: float = 0.01
 
     def __post_init__(self):
         if self.start_joints is not None:
@@ -414,10 +416,23 @@ def main(args: Args) -> None:
                 )
                 obs = env.step(command)
             else:
-                # Hold: keep robot at start position
-                target = hold_joints if hold_joints is not None else current_joints
-                obs = env.step(target)
-                command = target
+                # Hold: ramp smoothly toward start position (never jump directly)
+                if hold_joints is not None:
+                    target = hold_joints.copy()
+                    # Pad/truncate to match actual robot DOFs
+                    n = len(current_joints)
+                    if len(target) < n:
+                        target = np.concatenate([target, np.zeros(n - len(target), dtype=np.float32)])
+                    else:
+                        target = target[:n]
+                    delta = target - current_joints
+                    max_d = float(np.abs(delta).max())
+                    if max_d > args.reset_joint_delta:
+                        delta = delta / max_d * args.reset_joint_delta
+                    command = current_joints + delta
+                else:
+                    command = current_joints
+                obs = env.step(command)
 
             rgb, depth = camera.read()
 
