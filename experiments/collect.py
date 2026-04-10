@@ -40,7 +40,7 @@ class Args:
     camera_flip: bool = False
 
     # UI display scale factor (does not affect recorded resolution)
-    ui_scale: float = 1.5
+    ui_scale: float = 2.0
     # Number of arm joints (gripper is excluded from delta clipping)
     arm_dofs: int = 6
 
@@ -142,7 +142,7 @@ def _build_preview_frame(
     accent_color = (0, 60, 220) if recording else (0, 180, 60)
     cv2.line(preview, (0, panel_h), (W, panel_h), accent_color, 2)
 
-    mode_text = "\u25cf REC" if recording else "\u25cb IDLE"
+    mode_text = "[REC]" if recording else "[HOLD]"
     mode_color = (80, 80, 255) if recording else (80, 220, 80)
 
     cv2.putText(
@@ -361,25 +361,41 @@ def main(args: Args) -> None:
     buffers = _reset_episode_buffers()
 
     print("\nCollector started.")
-    print("Press 'r' to start recording an episode.")
-    print("Press 's' to save the current episode.")
-    print("Press 'x' to reset the robot to its start position.")
-    print("Press 'd' to discard the current in-memory episode.")
-    print("Press 'q' to quit.")
+    print("  Robot holds start position until 'r' is pressed.")
+    print("  r : start recording (enables teleoperation)")
+    print("  s : save current episode and return to hold")
+    print("  d : discard current episode and return to hold")
+    print("  x : force-reset robot to start position")
+    print("  q : quit")
+
+    # Resolve the hold target once; fall back to current joints if not configured
+    if args.start_joints is not None:
+        hold_joints = np.asarray(args.start_joints, dtype=np.float32)
+    else:
+        hold_joints = None
 
     try:
         obs = env.get_obs()
         while True:
+            # Always read the leader so its internal state stays current
             raw_action = agent.act(obs)
             current_joints = np.asarray(obs["joint_positions"], dtype=np.float32)
-            command = _clip_and_scale_action(
-                np.asarray(raw_action, dtype=np.float32),
-                current_joints,
-                args.scale,
-                args.max_joint_delta,
-                arm_dofs=args.arm_dofs,
-            )
-            obs = env.step(command)
+
+            if recording:
+                # Teleoperation: follow agent with delta clipping
+                command = _clip_and_scale_action(
+                    np.asarray(raw_action, dtype=np.float32),
+                    current_joints,
+                    args.scale,
+                    args.max_joint_delta,
+                    arm_dofs=args.arm_dofs,
+                )
+                obs = env.step(command)
+            else:
+                # Hold: keep robot at start position
+                target = hold_joints if hold_joints is not None else current_joints
+                obs = env.step(target)
+                command = target
 
             rgb, depth = camera.read()
 
@@ -404,6 +420,7 @@ def main(args: Args) -> None:
                 ui_scale=args.ui_scale,
             )
             cv2.imshow("collect_rgbd", frame)
+            cv2.resizeWindow("collect_rgbd", frame.shape[1], frame.shape[0])
 
             key = cv2.waitKey(1) & 0xFF
             if key == ord("r"):
