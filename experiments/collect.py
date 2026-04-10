@@ -16,7 +16,9 @@ from gello.utils.control_utils import move_to_start_position
 from gello.utils.launch_utils import instantiate_from_dict
 from gello.zmq_core.robot_node import ZMQClientRobot
 
+# 6 arm joints + gripper fully open (0.0 = open)
 UR10E_RESET_JOINTS_DEG = [0.00, -82.85, -122.92, -64.39, 90.26, -87.38]
+UR10E_RESET_GRIPPER_OPEN = 0.0
 
 
 @dataclass
@@ -279,9 +281,11 @@ def _clip_and_scale_action(
 
 
 def _maybe_apply_robot_reset_joints(env: RobotEnv, args: Args) -> None:
-    # Always fall back to the default reset joints when none are given explicitly
+    # Always fall back to the default reset joints when none are given explicitly.
+    # Include gripper-open so the 7-DOF shape matches when a gripper is attached.
     if args.start_joints is None:
-        args.start_joints = np.deg2rad(UR10E_RESET_JOINTS_DEG).astype(np.float32)
+        arm_reset = np.deg2rad(UR10E_RESET_JOINTS_DEG).astype(np.float32)
+        args.start_joints = np.append(arm_reset, UR10E_RESET_GRIPPER_OPEN).astype(np.float32)
 
     _move_robot_to_reset_joints(env, args.start_joints)
 
@@ -294,8 +298,16 @@ def _move_robot_to_reset_joints(
 
     reset_joints = np.asarray(start_joints, dtype=np.float32)
     curr_joints = np.asarray(env.get_obs()["joint_positions"], dtype=np.float32)
-    if reset_joints.shape != curr_joints.shape:
-        return False
+    n_robot = len(curr_joints)
+    n_reset = len(reset_joints)
+
+    # Pad reset target with zeros if robot has more DOFs (e.g. gripper added)
+    if n_reset < n_robot:
+        reset_joints = np.concatenate(
+            [reset_joints, np.zeros(n_robot - n_reset, dtype=np.float32)]
+        )
+    elif n_reset > n_robot:
+        reset_joints = reset_joints[:n_robot]
 
     max_delta = float(np.abs(curr_joints - reset_joints).max())
     steps = min(int(max_delta / 0.01), 100)
