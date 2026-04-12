@@ -356,6 +356,12 @@ def _clip_and_scale_action(
     return command
 
 
+def _gripper_toggle_state_from_obs(obs: Dict[str, Any], threshold: float = 0.5) -> float:
+    gripper = np.asarray(obs.get("gripper_position", 0.0), dtype=np.float32).reshape(-1)
+    gripper_val = float(gripper[0]) if gripper.size > 0 else 0.0
+    return np.float32(1.0 if gripper_val >= threshold else 0.0)
+
+
 def _maybe_apply_robot_reset_joints(env: RobotEnv, args: Args) -> None:
     # Always fall back to the default reset joints when none are given explicitly.
     # Include gripper-open so the 7-DOF shape matches when a gripper is attached.
@@ -457,6 +463,9 @@ def main(args: Args) -> None:
     episode_id = _next_episode_id(save_dir)
     recording = False
     buffers = _reset_episode_buffers()
+    gripper_toggle_state = np.float32(0.0)
+    trigger_pressed_last = False
+    gripper_toggle_threshold = 0.5
 
     save_executor: Optional[concurrent.futures.Executor] = None
     pending_saves: List[concurrent.futures.Future] = []
@@ -504,6 +513,15 @@ def main(args: Args) -> None:
                     args.wrist_joint_ids,
                     arm_dofs=args.arm_dofs,
                 )
+                if args.agent == "gello" and len(command) > args.arm_dofs:
+                    trigger_pressed = (
+                        float(np.asarray(raw_action, dtype=np.float32)[args.arm_dofs])
+                        >= gripper_toggle_threshold
+                    )
+                    if trigger_pressed and not trigger_pressed_last:
+                        gripper_toggle_state = np.float32(1.0 - gripper_toggle_state)
+                    command[args.arm_dofs :] = gripper_toggle_state
+                    trigger_pressed_last = trigger_pressed
                 obs = env.step(command)
             else:
                 # Hold: ramp smoothly toward start position (never jump directly)
@@ -522,6 +540,12 @@ def main(args: Args) -> None:
                     command = current_joints + delta
                 else:
                     command = current_joints
+                trigger_pressed_last = (
+                    args.agent == "gello"
+                    and len(raw_action) > args.arm_dofs
+                    and float(np.asarray(raw_action, dtype=np.float32)[args.arm_dofs])
+                    >= gripper_toggle_threshold
+                )
                 obs = env.step(command)
 
             rgb, depth = camera.read()
@@ -553,6 +577,15 @@ def main(args: Args) -> None:
                 if not recording:
                     recording = True
                     buffers = _reset_episode_buffers()
+                    gripper_toggle_state = _gripper_toggle_state_from_obs(
+                        obs, threshold=gripper_toggle_threshold
+                    )
+                    trigger_pressed_last = (
+                        args.agent == "gello"
+                        and len(raw_action) > args.arm_dofs
+                        and float(np.asarray(raw_action, dtype=np.float32)[args.arm_dofs])
+                        >= gripper_toggle_threshold
+                    )
                     print(f"[Episode {episode_id}] recording started.")
                 else:
                     print(f"[Episode {episode_id}] already recording.")
