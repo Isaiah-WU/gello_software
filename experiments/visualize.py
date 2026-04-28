@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import concurrent.futures
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, List, Optional, Tuple
@@ -16,6 +18,7 @@ class Args:
     scale: float = 1.0
     visualize_depth: bool = True
     overwrite: bool = False
+    num_workers: int = 0
     episode_ids: Optional[Tuple[int, ...]] = None
 
 
@@ -274,6 +277,32 @@ def _write_episode_video(
     return output_path
 
 
+def _render_episode_job(
+    job: Tuple[Path, Path, Optional[int], float, bool, bool]
+) -> Optional[Path]:
+    episode_file, output_path, fps, scale, visualize_depth, overwrite = job
+    return _write_episode_video(
+        episode_file,
+        output_path,
+        fps_override=fps,
+        scale=scale,
+        visualize_depth=visualize_depth,
+        overwrite=overwrite,
+    )
+
+
+def _resolve_num_workers(requested_workers: int, num_jobs: int) -> int:
+    if num_jobs <= 1:
+        return 1
+    if requested_workers < 0:
+        raise ValueError("--num-workers must be >= 0")
+    if requested_workers > 0:
+        return min(requested_workers, num_jobs)
+
+    cpu_count = os.cpu_count() or 1
+    return min(max(1, cpu_count - 1), num_jobs)
+
+
 def main(args: Args) -> None:
     path_to_data = Path(args.path_to_data).expanduser()
     episode_files = _filter_episode_files(
@@ -289,23 +318,57 @@ def main(args: Args) -> None:
     else:
         output_dir = Path(args.output_dir).expanduser()
 
-    print(f"Writing visualizations to {output_dir}")
-    written = 0
-    for episode_file in episode_files:
-        output_path = output_dir / f"{episode_file.stem}.mp4"
-        saved_path = _write_episode_video(
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    jobs = [
+        (
             episode_file,
-            output_path,
-            fps_override=args.fps,
-            scale=args.scale,
-            visualize_depth=args.visualize_depth,
-            overwrite=args.overwrite,
+            output_dir / f"{episode_file.stem}.mp4",
+            args.fps,
+            args.scale,
+            args.visualize_depth,
+            args.overwrite,
         )
-        if saved_path is not None:
-            written += 1
-            print(f"Saved {saved_path}")
+        for episode_file in episode_files
+    ]
+    num_workers = _resolve_num_workers(args.num_workers, len(jobs))
+
+    print(f"Writing visualizations to {output_dir}")
+    print(f"Using {num_workers} worker process(es) for {len(jobs)} episode(s).")
+    written = 0
+    errors = []
+
+    if num_workers == 1:
+        for job in jobs:
+            try:
+                saved_path = _render_episode_job(job)
+            except Exception as exc:
+                errors.append((job[0], exc))
+                continue
+            if saved_path is not None:
+                written += 1
+                print(f"Saved {saved_path}")
+    else:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=num_workers) as executor:
+            future_to_episode = {
+                executor.submit(_render_episode_job, job): job[0] for job in jobs
+            }
+            for future in concurrent.futures.as_completed(future_to_episode):
+                episode_file = future_to_episode[future]
+                try:
+                    saved_path = future.result()
+                except Exception as exc:
+                    errors.append((episode_file, exc))
+                    print(f"Failed {episode_file}: {exc}")
+                    continue
+                if saved_path is not None:
+                    written += 1
+                    print(f"Saved {saved_path}")
 
     print(f"Done. Wrote {written} video(s).")
+    if errors:
+        failed = ", ".join(str(path) for path, _ in errors)
+        raise RuntimeError(f"Failed to visualize {len(errors)} episode(s): {failed}")
 
 
 def entrypoint() -> None:
