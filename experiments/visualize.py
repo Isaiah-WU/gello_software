@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import concurrent.futures
+import multiprocessing
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, List, Optional, Tuple
@@ -19,6 +21,7 @@ class Args:
     visualize_depth: bool = True
     overwrite: bool = False
     num_workers: int = 0
+    strict: bool = False
     episode_ids: Optional[Tuple[int, ...]] = None
 
 
@@ -213,6 +216,9 @@ def _write_episode_video(
         print(f"Skipping existing video: {output_path}")
         return None
 
+    if not h5py.is_hdf5(episode_path):
+        raise OSError(f"{episode_path} is not a valid HDF5 file")
+
     with h5py.File(episode_path, "r") as f:
         if "observations" not in f:
             raise KeyError(f"{episode_path} does not contain an 'observations' group")
@@ -291,6 +297,35 @@ def _render_episode_job(
     )
 
 
+def _retry_failed_jobs_serially(
+    failed_jobs: List[Tuple[Path, Path, Optional[int], float, bool, bool]]
+) -> Tuple[int, List[Tuple[Path, Exception]]]:
+    written = 0
+    remaining_errors = []
+
+    for job in failed_jobs:
+        episode_file, output_path, fps, scale, visualize_depth, _overwrite = job
+        try:
+            saved_path = _write_episode_video(
+                episode_file,
+                output_path,
+                fps_override=fps,
+                scale=scale,
+                visualize_depth=visualize_depth,
+                overwrite=True,
+            )
+        except Exception as exc:
+            remaining_errors.append((episode_file, exc))
+            print(f"Retry failed {episode_file}: {exc}")
+            continue
+
+        if saved_path is not None:
+            written += 1
+            print(f"Saved {saved_path} on serial retry")
+
+    return written, remaining_errors
+
+
 def _resolve_num_workers(requested_workers: int, num_jobs: int) -> int:
     if num_jobs <= 1:
         return 1
@@ -337,6 +372,7 @@ def main(args: Args) -> None:
     print(f"Using {num_workers} worker process(es) for {len(jobs)} episode(s).")
     written = 0
     errors = []
+    failed_jobs = []
 
     if num_workers == 1:
         for job in jobs:
@@ -349,26 +385,41 @@ def main(args: Args) -> None:
                 written += 1
                 print(f"Saved {saved_path}")
     else:
-        with concurrent.futures.ProcessPoolExecutor(max_workers=num_workers) as executor:
+        start_method = "fork" if sys.platform.startswith("linux") else "spawn"
+        multiprocessing_context = multiprocessing.get_context(start_method)
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=num_workers,
+            mp_context=multiprocessing_context,
+        ) as executor:
             future_to_episode = {
-                executor.submit(_render_episode_job, job): job[0] for job in jobs
+                executor.submit(_render_episode_job, job): job for job in jobs
             }
             for future in concurrent.futures.as_completed(future_to_episode):
-                episode_file = future_to_episode[future]
+                job = future_to_episode[future]
+                episode_file = job[0]
                 try:
                     saved_path = future.result()
                 except Exception as exc:
                     errors.append((episode_file, exc))
+                    failed_jobs.append(job)
                     print(f"Failed {episode_file}: {exc}")
                     continue
                 if saved_path is not None:
                     written += 1
                     print(f"Saved {saved_path}")
 
+        if failed_jobs:
+            print(f"Retrying {len(failed_jobs)} failed episode(s) serially.")
+            retry_written, retry_errors = _retry_failed_jobs_serially(failed_jobs)
+            written += retry_written
+            errors = retry_errors
+
     print(f"Done. Wrote {written} video(s).")
     if errors:
         failed = ", ".join(str(path) for path, _ in errors)
-        raise RuntimeError(f"Failed to visualize {len(errors)} episode(s): {failed}")
+        print(f"Skipped {len(errors)} failed episode(s): {failed}")
+        if args.strict:
+            raise RuntimeError(f"Failed to visualize {len(errors)} episode(s): {failed}")
 
 
 def entrypoint() -> None:
