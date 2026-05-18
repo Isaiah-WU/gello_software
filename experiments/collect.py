@@ -206,15 +206,14 @@ def _next_episode_id(save_dir: Path) -> int:
 
 def _action_to_qpos_gripper(action: np.ndarray, obs: Dict[str, Any]) -> np.ndarray:
     action_vec = np.asarray(action, dtype=np.float32).reshape(-1)
-    if action_vec.size >= 8:
-        return np.concatenate([action_vec[:7], action_vec[7:8]], axis=0)
-
-    qpos = np.zeros(7, dtype=np.float32)
-    qpos[: min(7, action_vec.size)] = action_vec[:7]
-
     gripper = np.asarray(obs.get("gripper_position", 0.0), dtype=np.float32).reshape(-1)
     gripper_val = gripper[0] if gripper.size > 0 else np.float32(0.0)
-    return np.concatenate([qpos, np.array([gripper_val], dtype=np.float32)], axis=0)
+
+    arm = np.zeros(6, dtype=np.float32)
+    arm[: min(6, action_vec.size)] = action_vec[:6]
+    gripper_target = action_vec[-1] if action_vec.size >= 7 else gripper_val
+
+    return np.concatenate([arm, np.array([gripper_target], dtype=np.float32)], axis=0)
 
 
 def _save_episode_hdf5(
