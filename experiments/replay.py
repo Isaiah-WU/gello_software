@@ -33,6 +33,10 @@ DEPLOY_DOF = 7
 LEGACY_DOF = 8
 
 
+def _log_step(message: str) -> None:
+    print(f"[replay] {message}", flush=True)
+
+
 @dataclass
 class EpisodeData:
     path: Path
@@ -149,6 +153,7 @@ def _canonical_sequence(
 
 
 def load_episode(episode_path: Path, source: str) -> EpisodeData:
+    _log_step(f"Loading episode file: {episode_path}")
     with h5py.File(episode_path, "r") as f:
         if "observations/qpos" not in f:
             raise KeyError(f"{episode_path} is missing /observations/qpos")
@@ -182,6 +187,7 @@ def load_episode(episode_path: Path, source: str) -> EpisodeData:
         if timestamps is not None:
             timestamps = timestamps[:min_len]
 
+    _log_step("Episode loaded.")
     return EpisodeData(
         path=episode_path,
         qpos=qpos,
@@ -212,8 +218,12 @@ class URRTDEReplayInterface:
         import rtde_control
         import rtde_receive
 
+        _log_step(f"Connecting RTDE control: {robot_ip}")
         self.control = rtde_control.RTDEControlInterface(robot_ip)
+        _log_step("RTDE control connected.")
+        _log_step(f"Connecting RTDE receive: {robot_ip}")
         self.receive = rtde_receive.RTDEReceiveInterface(robot_ip)
+        _log_step("RTDE receive connected.")
         self.velocity = velocity
         self.acceleration = acceleration
         self.lookahead_time = lookahead_time
@@ -222,6 +232,7 @@ class URRTDEReplayInterface:
         self.last_gripper = None
 
         if use_gripper:
+            _log_step("Connecting gripper...")
             self.gripper = self._connect_gripper(
                 gripper_backend,
                 gripper_serial_port,
@@ -229,6 +240,7 @@ class URRTDEReplayInterface:
                 gripper_tcp_port,
                 auto_calibrate_gripper,
             )
+            _log_step("Gripper connected.")
 
     @staticmethod
     def _connect_gripper(
@@ -242,17 +254,22 @@ class URRTDEReplayInterface:
             from gello.robots.py_robotiq_gripper import RobotiqGripper
 
             gripper = RobotiqGripper()
+            _log_step(f"Opening USB gripper serial port: {serial_port}")
             gripper.connect(serial_port)
             print(f"USB gripper connected on {serial_port}")
             if auto_calibrate and hasattr(gripper, "activate"):
+                _log_step("Activating USB gripper...")
                 gripper.activate()
+                _log_step("USB gripper activated.")
             return gripper
 
         if backend == "tcp":
             from gello.robots.robotiq_gripper import RobotiqGripper
 
             gripper = RobotiqGripper()
+            _log_step(f"Opening TCP gripper connection: {ip}:{tcp_port}")
             gripper.connect(ip, tcp_port)
+            _log_step("Activating/calibrating TCP gripper...")
             gripper.activate(auto_calibrate=auto_calibrate)
             print(f"TCP gripper connected at {ip}:{tcp_port}")
             return gripper
@@ -403,7 +420,7 @@ def _image_panel(
 def _build_layout_check_frame(
     live_rgb: Optional[np.ndarray],
     live_depth: Optional[np.ndarray],
-    live_state: np.ndarray,
+    live_state: Optional[np.ndarray],
     episode: EpisodeData,
     frame_idx: int,
     scale: float,
@@ -413,7 +430,6 @@ def _build_layout_check_frame(
     frame_idx = int(np.clip(frame_idx, 0, episode.qpos.shape[0] - 1))
     data_state = episode.qpos[frame_idx]
     action = episode.actions[frame_idx]
-    delta = live_state - data_state
 
     data_lines = [
         f"frame: {frame_idx + 1}/{episode.qpos.shape[0]}",
@@ -421,12 +437,20 @@ def _build_layout_check_frame(
         f"gripper: {data_state[-1]:.3f}",
         f"action: {_format_vector(action)}",
     ]
-    live_lines = [
-        f"qpos: {_format_vector(live_state[:UR_ARM_DOF])}",
-        f"gripper: {live_state[-1]:.3f}",
-        f"arm delta max: {np.max(np.abs(delta[:UR_ARM_DOF])):.4f} rad",
-        f"gripper delta: {delta[-1]:+.4f}",
-    ]
+    if live_state is None:
+        live_lines = [
+            "robot: not connected yet",
+            "press s to connect and start",
+            "use --no-layout-camera if camera blocks",
+        ]
+    else:
+        delta = live_state - data_state
+        live_lines = [
+            f"qpos: {_format_vector(live_state[:UR_ARM_DOF])}",
+            f"gripper: {live_state[-1]:.3f}",
+            f"arm delta max: {np.max(np.abs(delta[:UR_ARM_DOF])):.4f} rad",
+            f"gripper delta: {delta[-1]:+.4f}",
+        ]
 
     collected_rgb = episode.rgb[frame_idx] if episode.rgb is not None else None
     collected_depth = episode.depth[frame_idx] if episode.depth is not None else None
@@ -454,18 +478,23 @@ def _build_layout_check_frame(
 
 def _open_layout_camera(args: argparse.Namespace):
     if not args.layout_camera:
+        _log_step("Layout camera disabled.")
         return None
 
     from gello.cameras.realsense_camera import RealSenseCamera, get_device_ids
 
     camera_device_id = args.camera_device_id
     if camera_device_id is None:
+        _log_step("Scanning RealSense device ids...")
         device_ids = get_device_ids()
         if not device_ids:
             raise RuntimeError("No RealSense camera found. Use --no-layout-camera to compare robot state only.")
         camera_device_id = device_ids[0]
         print(f"Using first RealSense device for layout check: {camera_device_id}")
-    return RealSenseCamera(device_id=camera_device_id, flip=args.camera_flip)
+    _log_step(f"Opening RealSense camera: {camera_device_id}")
+    camera = RealSenseCamera(device_id=camera_device_id, flip=args.camera_flip)
+    _log_step("RealSense camera opened.")
+    return camera
 
 
 def _close_layout_camera(camera) -> None:
@@ -478,20 +507,35 @@ def _close_layout_camera(camera) -> None:
             pass
 
 
-def _show_layout_check(args: argparse.Namespace, robot: URRTDEReplayInterface, episode: EpisodeData) -> bool:
+def _show_layout_check(
+    args: argparse.Namespace,
+    robot: Optional[URRTDEReplayInterface],
+    episode: EpisodeData,
+) -> bool:
     import cv2
 
-    camera = _open_layout_camera(args)
+    camera = None
     frame_idx = int(np.clip(args.layout_frame, 0, episode.qpos.shape[0] - 1))
     try:
         print("READY. Press 's' to start replay.")
         cv2.namedWindow("Teleop System", cv2.WINDOW_NORMAL)
+        initial_frame = _build_layout_check_frame(None, None, None, episode, frame_idx, args.layout_scale)
+        cv2.imshow("Teleop System", initial_frame)
+        cv2.waitKey(1)
         while True:
             live_rgb = None
             live_depth = None
-            if camera is not None:
-                live_rgb, live_depth = camera.read()
-            live_state = robot.current_command_state()
+            if args.layout_camera:
+                if camera is None:
+                    try:
+                        print("Opening layout camera...")
+                        camera = _open_layout_camera(args)
+                    except Exception as exc:
+                        print(f"Layout camera unavailable: {exc}")
+                        args.layout_camera = False
+                if camera is not None:
+                    live_rgb, live_depth = camera.read()
+            live_state = None if robot is None else robot.current_command_state()
             frame = _build_layout_check_frame(live_rgb, live_depth, live_state, episode, frame_idx, args.layout_scale)
             cv2.imshow("Teleop System", frame)
             key = cv2.waitKey(50) & 0xFF
@@ -511,7 +555,10 @@ def _show_layout_check(args: argparse.Namespace, robot: URRTDEReplayInterface, e
 def _read_camera_frame(camera) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
     if camera is None:
         return None, None
-    return camera.read()
+    _log_step("Reading camera frame...")
+    frame = camera.read()
+    _log_step("Camera frame read.")
+    return frame
 
 
 def _draw_frame(
@@ -660,6 +707,7 @@ def _confirm_or_exit(args: argparse.Namespace, episode: EpisodeData, dt: float) 
 
 
 def replay_episode(args: argparse.Namespace) -> None:
+    _log_step("Selecting episode file...")
     episode_file = select_episode_file(Path(args.path), args.episode)
     episode = load_episode(episode_file, args.source)
     hz = args.hz or episode.hz or 30
@@ -673,46 +721,61 @@ def replay_episode(args: argparse.Namespace) -> None:
         print("Dry run complete; no robot commands were sent.")
         return
 
-    robot = URRTDEReplayInterface(
-        args.robot_ip,
-        use_gripper=not args.no_gripper,
-        gripper_backend=args.gripper_backend,
-        gripper_serial_port=args.gripper_serial_port,
-        gripper_ip=args.gripper_ip,
-        gripper_tcp_port=args.gripper_tcp_port,
-        auto_calibrate_gripper=args.auto_calibrate_gripper,
-        velocity=args.velocity,
-        acceleration=args.acceleration,
-        lookahead_time=args.lookahead_time,
-        gain=args.gain,
-    )
-
+    robot = None
     camera = None
     try:
         if args.layout_check:
-            should_continue = _show_layout_check(args, robot, episode)
+            _log_step("Opening layout check GUI...")
+            should_continue = _show_layout_check(args, None, episode)
+            _log_step(f"Layout check closed. continue={should_continue}")
             if args.layout_check_only or not should_continue:
                 print("Layout check complete; no replay commands were sent.")
                 return
 
+        _log_step(f"Connecting to UR robot at {args.robot_ip}...")
+        robot = URRTDEReplayInterface(
+            args.robot_ip,
+            use_gripper=not args.no_gripper,
+            gripper_backend=args.gripper_backend,
+            gripper_serial_port=args.gripper_serial_port,
+            gripper_ip=args.gripper_ip,
+            gripper_tcp_port=args.gripper_tcp_port,
+            auto_calibrate_gripper=args.auto_calibrate_gripper,
+            velocity=args.velocity,
+            acceleration=args.acceleration,
+            lookahead_time=args.lookahead_time,
+            gain=args.gain,
+        )
+        _log_step("Robot connected.")
+
         if args.preview and args.layout_camera:
+            _log_step("Opening preview camera...")
             camera = _open_layout_camera(args)
 
         if args.open_gripper_first and not args.no_gripper:
+            _log_step("Opening gripper before replay...")
             robot.command(np.concatenate([robot.current_arm_joints(), np.array([0.0])]), dt, gripper_deadband=0.0)
             time.sleep(0.5)
+            _log_step("Initial gripper open command finished.")
 
         if args.move_to_start:
-            print("Moving to episode start...")
+            _log_step("Moving to episode start...")
             start_command = episode.qpos[0] if args.start_source == "qpos" else episode.actions[0]
+            _log_step("Commanding start gripper position...")
             robot.command_gripper(float(start_command[-1]), deadband=0.0)
+            _log_step("Commanding smooth arm move to start...")
             robot.move_arm_smooth(start_command[:UR_ARM_DOF], args.start_duration, hz)
+            _log_step("Move to episode start finished.")
 
-        print("Replaying. Press q in the preview window to stop.")
+        _log_step("Starting replay loop. Press q in the preview window to stop.")
         total_frames = episode.actions.shape[0]
         for frame_idx, command in enumerate(episode.actions):
+            if frame_idx == 0:
+                _log_step("Sending first replay command...")
             cycle_start = time.perf_counter()
             robot.command(command, dt, gripper_deadband=args.gripper_deadband)
+            if frame_idx == 0:
+                _log_step("First replay command sent.")
 
             if args.preview:
                 import cv2
@@ -729,7 +792,8 @@ def replay_episode(args: argparse.Namespace) -> None:
                 time.sleep(remaining)
     finally:
         _close_layout_camera(camera)
-        robot.close()
+        if robot is not None:
+            robot.close()
         if args.preview:
             try:
                 import cv2
