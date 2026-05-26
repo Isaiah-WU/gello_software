@@ -39,6 +39,7 @@ class EpisodeData:
     qpos: np.ndarray
     actions: np.ndarray
     rgb: Optional[np.ndarray]
+    depth: Optional[np.ndarray]
     timestamps: Optional[np.ndarray]
     hz: Optional[int]
 
@@ -165,6 +166,7 @@ def load_episode(episode_path: Path, source: str) -> EpisodeData:
             raise ValueError(f"Unsupported replay source: {source}")
 
         rgb = f["observations/rgb"][:] if "observations/rgb" in f else None
+        depth = f["observations/depth"][:] if "observations/depth" in f else None
         timestamps = f["timestamps"][:] if "timestamps" in f else None
         hz_attr = f.attrs.get("hz", None)
         hz = int(hz_attr) if hz_attr is not None else None
@@ -175,6 +177,8 @@ def load_episode(episode_path: Path, source: str) -> EpisodeData:
         qpos = qpos[:min_len]
         if rgb is not None:
             rgb = rgb[:min_len]
+        if depth is not None:
+            depth = depth[:min_len]
         if timestamps is not None:
             timestamps = timestamps[:min_len]
 
@@ -183,6 +187,7 @@ def load_episode(episode_path: Path, source: str) -> EpisodeData:
         qpos=qpos,
         actions=actions,
         rgb=rgb,
+        depth=depth,
         timestamps=timestamps,
         hz=hz,
     )
@@ -257,6 +262,17 @@ class URRTDEReplayInterface:
     def current_arm_joints(self) -> np.ndarray:
         return np.asarray(self.receive.getActualQ(), dtype=np.float32)
 
+    def current_command_state(self) -> np.ndarray:
+        arm = self.current_arm_joints()
+        gripper = np.float32(0.0)
+        if self.gripper is not None:
+            try:
+                gripper = np.float32(self.gripper.get_current_position() / 255.0)
+            except Exception:
+                if self.last_gripper is not None:
+                    gripper = np.float32(self.last_gripper)
+        return np.concatenate([arm, np.array([np.clip(gripper, 0.0, 1.0)], dtype=np.float32)])
+
     def command(self, command: np.ndarray, dt: float, *, gripper_deadband: float) -> None:
         command = _canonical_command(command)
         target_arm = command[:UR_ARM_DOF].astype(float).tolist()
@@ -312,6 +328,186 @@ class URRTDEReplayInterface:
                 pass
 
 
+def _format_vector(values: Optional[np.ndarray], precision: int = 3) -> str:
+    if values is None:
+        return "n/a"
+    return np.array2string(np.asarray(values).reshape(-1), precision=precision, separator=", ")
+
+
+def _prepare_depth_vis(depth: np.ndarray) -> np.ndarray:
+    import cv2
+
+    depth_2d = np.asarray(depth).squeeze().astype(np.float32)
+    finite_mask = np.isfinite(depth_2d)
+    if not finite_mask.any():
+        normalized = np.zeros_like(depth_2d, dtype=np.uint8)
+    else:
+        valid_depth = depth_2d[finite_mask]
+        depth_min = np.percentile(valid_depth, 2)
+        depth_max = np.percentile(valid_depth, 98)
+        if depth_max <= depth_min:
+            depth_max = depth_min + 1.0
+        clipped = np.clip(depth_2d, depth_min, depth_max)
+        normalized = ((clipped - depth_min) / (depth_max - depth_min) * 255).astype(np.uint8)
+    return cv2.applyColorMap(normalized, cv2.COLORMAP_TURBO)
+
+
+def _image_panel(
+    title: str,
+    rgb: Optional[np.ndarray],
+    depth: Optional[np.ndarray],
+    lines: list[str],
+    *,
+    width: int = 640,
+    height: int = 520,
+) -> np.ndarray:
+    import cv2
+
+    if rgb is None:
+        image = np.zeros((height, width, 3), dtype=np.uint8)
+        cv2.putText(
+            image,
+            "WAITING FOR CAMERA...",
+            (int(width * 0.1), int(height / 2)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 0, 255),
+            2,
+            cv2.LINE_AA,
+        )
+    else:
+        rgb_bgr = np.asarray(rgb)[:, :, ::-1].copy()
+        if depth is not None:
+            depth_vis = _prepare_depth_vis(depth)
+            if depth_vis.shape[:2] != rgb_bgr.shape[:2]:
+                depth_vis = cv2.resize(depth_vis, (rgb_bgr.shape[1], rgb_bgr.shape[0]))
+            image = np.hstack([rgb_bgr, depth_vis])
+        else:
+            image = rgb_bgr
+        image = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+
+    label_color = (0, 255, 0) if "Collected" in title or "START" in title else (0, 0, 255)
+    cv2.putText(image, title, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, label_color, 2, cv2.LINE_AA)
+
+    overlay = image.copy()
+    panel_height = 30 + 22 * len(lines)
+    cv2.rectangle(overlay, (0, height - panel_height), (width, height), (18, 18, 18), thickness=-1)
+    cv2.addWeighted(overlay, 0.55, image, 0.45, 0, image)
+    y = height - panel_height + 24
+    for line in lines:
+        cv2.putText(image, line, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (225, 225, 225), 1, cv2.LINE_AA)
+        y += 22
+    return image
+
+
+def _build_layout_check_frame(
+    live_rgb: Optional[np.ndarray],
+    live_depth: Optional[np.ndarray],
+    live_state: np.ndarray,
+    episode: EpisodeData,
+    frame_idx: int,
+    scale: float,
+) -> np.ndarray:
+    import cv2
+
+    frame_idx = int(np.clip(frame_idx, 0, episode.qpos.shape[0] - 1))
+    data_state = episode.qpos[frame_idx]
+    action = episode.actions[frame_idx]
+    delta = live_state - data_state
+
+    data_lines = [
+        f"frame: {frame_idx + 1}/{episode.qpos.shape[0]}",
+        f"qpos: {_format_vector(data_state[:UR_ARM_DOF])}",
+        f"gripper: {data_state[-1]:.3f}",
+        f"action: {_format_vector(action)}",
+    ]
+    live_lines = [
+        f"qpos: {_format_vector(live_state[:UR_ARM_DOF])}",
+        f"gripper: {live_state[-1]:.3f}",
+        f"arm delta max: {np.max(np.abs(delta[:UR_ARM_DOF])):.4f} rad",
+        f"gripper delta: {delta[-1]:+.4f}",
+    ]
+
+    collected_rgb = episode.rgb[frame_idx] if episode.rgb is not None else None
+    collected_depth = episode.depth[frame_idx] if episode.depth is not None else None
+    data_panel = _image_panel("START POS" if frame_idx == 0 else f"REPLAY: {frame_idx}/{episode.qpos.shape[0]}", collected_rgb, collected_depth, data_lines)
+    live_panel = _image_panel("LIVE OBSERVATION", live_rgb, live_depth, live_lines)
+    frame = np.hstack((data_panel, live_panel))
+
+    footer_h = 42
+    footer = np.full((footer_h, frame.shape[1], 3), 18, dtype=np.uint8)
+    cv2.putText(
+        footer,
+        "s=start replay   q=quit   n/p=next/previous collected frame",
+        (16, 27),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (185, 185, 185),
+        1,
+        cv2.LINE_AA,
+    )
+    frame = np.vstack([frame, footer])
+    if scale != 1.0:
+        frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
+    return frame
+
+
+def _open_layout_camera(args: argparse.Namespace):
+    if not args.layout_camera:
+        return None
+
+    from gello.cameras.realsense_camera import RealSenseCamera, get_device_ids
+
+    camera_device_id = args.camera_device_id
+    if camera_device_id is None:
+        device_ids = get_device_ids()
+        if not device_ids:
+            raise RuntimeError("No RealSense camera found. Use --no-layout-camera to compare robot state only.")
+        camera_device_id = device_ids[0]
+        print(f"Using first RealSense device for layout check: {camera_device_id}")
+    return RealSenseCamera(device_id=camera_device_id, flip=args.camera_flip)
+
+
+def _close_layout_camera(camera) -> None:
+    if camera is None:
+        return
+    if hasattr(camera, "_pipeline"):
+        try:
+            camera._pipeline.stop()
+        except Exception:
+            pass
+
+
+def _show_layout_check(args: argparse.Namespace, robot: URRTDEReplayInterface, episode: EpisodeData) -> bool:
+    import cv2
+
+    camera = _open_layout_camera(args)
+    frame_idx = int(np.clip(args.layout_frame, 0, episode.qpos.shape[0] - 1))
+    try:
+        print("READY. Press 's' to start replay.")
+        cv2.namedWindow("Teleop System", cv2.WINDOW_NORMAL)
+        while True:
+            live_rgb = None
+            live_depth = None
+            if camera is not None:
+                live_rgb, live_depth = camera.read()
+            live_state = robot.current_command_state()
+            frame = _build_layout_check_frame(live_rgb, live_depth, live_state, episode, frame_idx, args.layout_scale)
+            cv2.imshow("Teleop System", frame)
+            key = cv2.waitKey(50) & 0xFF
+            if key in (ord("s"), ord("c"), ord(" ")):
+                return True
+            if key == ord("q") or key == 27:
+                return False
+            if key == ord("n"):
+                frame_idx = min(frame_idx + 1, episode.qpos.shape[0] - 1)
+            if key == ord("p"):
+                frame_idx = max(frame_idx - 1, 0)
+    finally:
+        _close_layout_camera(camera)
+        cv2.destroyWindow("Teleop System")
+
+
 def _draw_frame(
     frame: np.ndarray,
     frame_idx: int,
@@ -362,13 +558,17 @@ def _draw_frame(
     return display
 
 
-def _confirm_or_exit(args: argparse.Namespace, episode: EpisodeData, dt: float) -> None:
+def _print_episode_summary(episode: EpisodeData, dt: float) -> None:
     print(f"Episode: {episode.path}")
     print(f"Frames: {episode.actions.shape[0]}")
     print(f"Command shape: {episode.actions.shape}")
     print(f"First command: {np.array2string(episode.actions[0], precision=4, separator=', ')}")
     print(f"Last command:  {np.array2string(episode.actions[-1], precision=4, separator=', ')}")
     print(f"Replay dt: {dt:.4f}s ({1.0 / dt:.1f} Hz)")
+
+
+def _confirm_or_exit(args: argparse.Namespace, episode: EpisodeData, dt: float) -> None:
+    _print_episode_summary(episode, dt)
     if args.dry_run:
         return
     if args.yes:
@@ -383,7 +583,10 @@ def replay_episode(args: argparse.Namespace) -> None:
     episode = load_episode(episode_file, args.source)
     hz = args.hz or episode.hz or 30
     dt = 1.0 / float(hz)
-    _confirm_or_exit(args, episode, dt)
+    if args.layout_check:
+        _print_episode_summary(episode, dt)
+    else:
+        _confirm_or_exit(args, episode, dt)
 
     if args.dry_run:
         print("Dry run complete; no robot commands were sent.")
@@ -404,6 +607,13 @@ def replay_episode(args: argparse.Namespace) -> None:
     )
 
     try:
+        if args.layout_check:
+            should_continue = _show_layout_check(args, robot, episode)
+            if args.layout_check_only or not should_continue:
+                print("Layout check complete; no replay commands were sent.")
+                return
+            _confirm_or_exit(args, episode, dt)
+
         if args.open_gripper_first and not args.no_gripper:
             robot.command(np.concatenate([robot.current_arm_joints(), np.array([0.0])]), dt, gripper_deadband=0.0)
             time.sleep(0.5)
@@ -424,7 +634,7 @@ def replay_episode(args: argparse.Namespace) -> None:
                 import cv2
 
                 display = _draw_frame(episode.rgb[frame_idx], frame_idx, total_frames, command, args.scale)
-                cv2.imshow("gello_replay", display)
+                cv2.imshow("Teleop System", display)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
 
@@ -486,6 +696,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gripper-deadband", type=float, default=0.01)
     parser.add_argument("--preview", action="store_true", help="Show recorded RGB while replaying.")
     parser.add_argument("--scale", type=float, default=1.0, help="Preview scale.")
+    parser.add_argument(
+        "--layout-check",
+        action="store_true",
+        help="Before replay, show live observation beside collected data to confirm experiment layout.",
+    )
+    parser.add_argument(
+        "--layout-check-only",
+        action="store_true",
+        help="Show the layout comparison and exit without replaying.",
+    )
+    parser.add_argument(
+        "--layout-frame",
+        type=int,
+        default=0,
+        help="Collected frame index used first in the layout comparison.",
+    )
+    parser.add_argument(
+        "--layout-scale",
+        type=float,
+        default=0.7,
+        help="Display scale for the layout comparison window.",
+    )
+    parser.add_argument(
+        "--layout-camera",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Read the current RealSense image for layout comparison.",
+    )
+    parser.add_argument("--camera-device-id", default=None, help="RealSense device id for layout comparison.")
+    parser.add_argument("--camera-flip", action="store_true", help="Flip RealSense image during layout comparison.")
     parser.add_argument("--dry-run", action="store_true", help="Load and summarize episode without commanding robot.")
     parser.add_argument("--yes", action="store_true", help="Skip interactive confirmation.")
     return parser
@@ -494,6 +734,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = build_arg_parser()
     args = parser.parse_args()
+    if args.layout_check_only:
+        args.layout_check = True
     if args.list:
         list_episodes(Path(args.path))
         return
