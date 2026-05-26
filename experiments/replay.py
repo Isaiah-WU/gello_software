@@ -194,8 +194,10 @@ class URRTDEReplayInterface:
         robot_ip: str,
         *,
         use_gripper: bool,
+        gripper_backend: str,
+        gripper_serial_port: str,
         gripper_ip: str,
-        gripper_port: int,
+        gripper_tcp_port: int,
         auto_calibrate_gripper: bool,
         velocity: float,
         acceleration: float,
@@ -215,11 +217,42 @@ class URRTDEReplayInterface:
         self.last_gripper = None
 
         if use_gripper:
+            self.gripper = self._connect_gripper(
+                gripper_backend,
+                gripper_serial_port,
+                gripper_ip,
+                gripper_tcp_port,
+                auto_calibrate_gripper,
+            )
+
+    @staticmethod
+    def _connect_gripper(
+        backend: str,
+        serial_port: str,
+        ip: str,
+        tcp_port: int,
+        auto_calibrate: bool,
+    ):
+        if backend == "usb":
+            from gello.robots.py_robotiq_gripper import RobotiqGripper
+
+            gripper = RobotiqGripper()
+            gripper.connect(serial_port)
+            print(f"USB gripper connected on {serial_port}")
+            if auto_calibrate and hasattr(gripper, "activate"):
+                gripper.activate()
+            return gripper
+
+        if backend == "tcp":
             from gello.robots.robotiq_gripper import RobotiqGripper
 
-            self.gripper = RobotiqGripper()
-            self.gripper.connect(gripper_ip, gripper_port)
-            self.gripper.activate(auto_calibrate=auto_calibrate_gripper)
+            gripper = RobotiqGripper()
+            gripper.connect(ip, tcp_port)
+            gripper.activate(auto_calibrate=auto_calibrate)
+            print(f"TCP gripper connected at {ip}:{tcp_port}")
+            return gripper
+
+        raise ValueError(f"Unsupported gripper backend: {backend}")
 
     def current_arm_joints(self) -> np.ndarray:
         return np.asarray(self.receive.getActualQ(), dtype=np.float32)
@@ -359,8 +392,10 @@ def replay_episode(args: argparse.Namespace) -> None:
     robot = URRTDEReplayInterface(
         args.robot_ip,
         use_gripper=not args.no_gripper,
+        gripper_backend=args.gripper_backend,
+        gripper_serial_port=args.gripper_serial_port,
         gripper_ip=args.gripper_ip,
-        gripper_port=args.gripper_port,
+        gripper_tcp_port=args.gripper_tcp_port,
         auto_calibrate_gripper=args.auto_calibrate_gripper,
         velocity=args.velocity,
         acceleration=args.acceleration,
@@ -416,9 +451,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hz", type=int, default=None, help="Replay frequency. Defaults to episode attr hz or 30.")
     parser.add_argument("--robot-ip", default="192.168.1.9")
     parser.add_argument("--no-gripper", action="store_true", help="Only replay arm joints.")
-    parser.add_argument("--gripper-ip", default="192.168.1.10")
-    parser.add_argument("--gripper-port", type=int, default=63352)
-    parser.add_argument("--auto-calibrate-gripper", action="store_true")
+    parser.add_argument(
+        "--gripper-backend",
+        choices=("usb", "tcp"),
+        default="usb",
+        help="How to connect to the Robotiq gripper. Defaults to the host USB serial connection.",
+    )
+    parser.add_argument(
+        "--gripper-serial-port",
+        default="/dev/ttyUSB0",
+        help="USB serial port for the directly connected Robotiq gripper.",
+    )
+    parser.add_argument("--gripper-ip", default="192.168.1.10", help="Robotiq TCP IP when --gripper-backend=tcp.")
+    parser.add_argument(
+        "--gripper-tcp-port",
+        type=int,
+        default=63352,
+        help="Robotiq TCP port when --gripper-backend=tcp.",
+    )
+    parser.add_argument(
+        "--auto-calibrate-gripper",
+        action="store_true",
+        help="Activate/calibrate the gripper on connect when supported.",
+    )
     parser.add_argument("--open-gripper-first", action="store_true")
     parser.add_argument("--move-to-start", action="store_true", default=True)
     parser.add_argument("--no-move-to-start", dest="move_to_start", action="store_false")
