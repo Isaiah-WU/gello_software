@@ -508,6 +508,12 @@ def _show_layout_check(args: argparse.Namespace, robot: URRTDEReplayInterface, e
         cv2.destroyWindow("Teleop System")
 
 
+def _read_camera_frame(camera) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    if camera is None:
+        return None, None
+    return camera.read()
+
+
 def _draw_frame(
     frame: np.ndarray,
     frame_idx: int,
@@ -558,6 +564,81 @@ def _draw_frame(
     return display
 
 
+def _draw_replay_gui(
+    replay_rgb: Optional[np.ndarray],
+    live_rgb: Optional[np.ndarray],
+    frame_idx: int,
+    total_frames: int,
+    command: np.ndarray,
+    scale: float,
+) -> np.ndarray:
+    import cv2
+
+    if replay_rgb is None:
+        replay = np.zeros((480, 640, 3), dtype=np.uint8)
+        cv2.putText(replay, "NO REPLAY IMAGE", (64, 240), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+    else:
+        replay = np.asarray(replay_rgb)[:, :, ::-1].copy()
+
+    h, w = replay.shape[:2]
+    if live_rgb is None:
+        live = np.zeros_like(replay)
+        cv2.putText(
+            live,
+            "WAITING FOR CAMERA...",
+            (int(w * 0.1), int(h / 2)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 0, 255),
+            2,
+            cv2.LINE_AA,
+        )
+    else:
+        live = np.asarray(live_rgb)[:, :, ::-1].copy()
+        live = cv2.resize(live, (w, h), interpolation=cv2.INTER_AREA)
+
+    cv2.putText(
+        replay,
+        f"REPLAYING: {frame_idx}/{total_frames}",
+        (10, 30),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (0, 255, 0),
+        2,
+        cv2.LINE_AA,
+    )
+    cv2.putText(live, "LIVE OBSERVATION", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2, cv2.LINE_AA)
+    cv2.putText(
+        replay,
+        f"arm {np.array2string(command[:UR_ARM_DOF], precision=2, separator=', ')}",
+        (10, h - 36),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.45,
+        (235, 235, 235),
+        1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        replay,
+        f"gripper {command[-1]:.3f}    q=quit",
+        (10, h - 12),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.45,
+        (235, 235, 235),
+        1,
+        cv2.LINE_AA,
+    )
+
+    combined = np.hstack((replay, live))
+    if scale != 1.0:
+        combined = cv2.resize(
+            combined,
+            (max(1, int(combined.shape[1] * scale)), max(1, int(combined.shape[0] * scale))),
+            interpolation=cv2.INTER_LINEAR,
+        )
+    return combined
+
+
 def _print_episode_summary(episode: EpisodeData, dt: float) -> None:
     print(f"Episode: {episode.path}")
     print(f"Frames: {episode.actions.shape[0]}")
@@ -606,13 +687,16 @@ def replay_episode(args: argparse.Namespace) -> None:
         gain=args.gain,
     )
 
+    camera = None
     try:
         if args.layout_check:
             should_continue = _show_layout_check(args, robot, episode)
             if args.layout_check_only or not should_continue:
                 print("Layout check complete; no replay commands were sent.")
                 return
-            _confirm_or_exit(args, episode, dt)
+
+        if args.preview and args.layout_camera:
+            camera = _open_layout_camera(args)
 
         if args.open_gripper_first and not args.no_gripper:
             robot.command(np.concatenate([robot.current_arm_joints(), np.array([0.0])]), dt, gripper_deadband=0.0)
@@ -630,10 +714,12 @@ def replay_episode(args: argparse.Namespace) -> None:
             cycle_start = time.perf_counter()
             robot.command(command, dt, gripper_deadband=args.gripper_deadband)
 
-            if args.preview and episode.rgb is not None:
+            if args.preview:
                 import cv2
 
-                display = _draw_frame(episode.rgb[frame_idx], frame_idx, total_frames, command, args.scale)
+                live_rgb, _live_depth = _read_camera_frame(camera)
+                replay_rgb = episode.rgb[frame_idx] if episode.rgb is not None else None
+                display = _draw_replay_gui(replay_rgb, live_rgb, frame_idx, total_frames, command, args.scale)
                 cv2.imshow("Teleop System", display)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
@@ -642,6 +728,7 @@ def replay_episode(args: argparse.Namespace) -> None:
             if remaining > 0:
                 time.sleep(remaining)
     finally:
+        _close_layout_camera(camera)
         robot.close()
         if args.preview:
             try:
@@ -694,12 +781,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lookahead-time", type=float, default=0.2)
     parser.add_argument("--gain", type=int, default=100)
     parser.add_argument("--gripper-deadband", type=float, default=0.01)
-    parser.add_argument("--preview", action="store_true", help="Show recorded RGB while replaying.")
-    parser.add_argument("--scale", type=float, default=1.0, help="Preview scale.")
+    parser.add_argument(
+        "--preview",
+        dest="preview",
+        action="store_true",
+        default=True,
+        help="Show the Teleop System replay/live GUI while replaying.",
+    )
+    parser.add_argument(
+        "--no-preview",
+        dest="preview",
+        action="store_false",
+        help="Disable the replay/live GUI during replay.",
+    )
+    parser.add_argument("--scale", type=float, default=0.7, help="Preview scale.")
     parser.add_argument(
         "--layout-check",
+        dest="layout_check",
         action="store_true",
+        default=True,
         help="Before replay, show live observation beside collected data to confirm experiment layout.",
+    )
+    parser.add_argument(
+        "--no-layout-check",
+        dest="layout_check",
+        action="store_false",
+        help="Skip the Teleop System layout confirmation GUI.",
     )
     parser.add_argument(
         "--layout-check-only",
