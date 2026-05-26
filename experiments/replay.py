@@ -720,9 +720,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--layout-camera",
-        action=argparse.BooleanOptionalAction,
+        dest="layout_camera",
+        action="store_true",
         default=True,
         help="Read the current RealSense image for layout comparison.",
+    )
+    parser.add_argument(
+        "--no-layout-camera",
+        dest="layout_camera",
+        action="store_false",
+        help="Compare robot state only, without reading the RealSense camera.",
     )
     parser.add_argument("--camera-device-id", default=None, help="RealSense device id for layout comparison.")
     parser.add_argument("--camera-flip", action="store_true", help="Flip RealSense image during layout comparison.")
