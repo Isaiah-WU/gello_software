@@ -376,7 +376,7 @@ def _image_panel(
     lines: list[str],
     *,
     width: int = 640,
-    height: int = 520,
+    height: int = 480,
 ) -> np.ndarray:
     import cv2
 
@@ -394,13 +394,7 @@ def _image_panel(
         )
     else:
         rgb_bgr = np.asarray(rgb)[:, :, ::-1].copy()
-        if depth is not None:
-            depth_vis = _prepare_depth_vis(depth)
-            if depth_vis.shape[:2] != rgb_bgr.shape[:2]:
-                depth_vis = cv2.resize(depth_vis, (rgb_bgr.shape[1], rgb_bgr.shape[0]))
-            image = np.hstack([rgb_bgr, depth_vis])
-        else:
-            image = rgb_bgr
+        image = rgb_bgr
         image = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
 
     label_color = (0, 255, 0) if "Collected" in title or "START" in title else (0, 0, 255)
@@ -415,6 +409,13 @@ def _image_panel(
         cv2.putText(image, line, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (225, 225, 225), 1, cv2.LINE_AA)
         y += 22
     return image
+
+
+def _rgb_panel_size(episode: EpisodeData) -> tuple[int, int]:
+    if episode.rgb is None:
+        return 640, 480
+    height, width = episode.rgb[0].shape[:2]
+    return int(width), int(height)
 
 
 def _build_layout_check_frame(
@@ -453,9 +454,23 @@ def _build_layout_check_frame(
         ]
 
     collected_rgb = episode.rgb[frame_idx] if episode.rgb is not None else None
-    collected_depth = episode.depth[frame_idx] if episode.depth is not None else None
-    data_panel = _image_panel("START POS" if frame_idx == 0 else f"REPLAY: {frame_idx}/{episode.qpos.shape[0]}", collected_rgb, collected_depth, data_lines)
-    live_panel = _image_panel("LIVE OBSERVATION", live_rgb, live_depth, live_lines)
+    panel_width, panel_height = _rgb_panel_size(episode)
+    data_panel = _image_panel(
+        "START POS" if frame_idx == 0 else f"REPLAY: {frame_idx}/{episode.qpos.shape[0]}",
+        collected_rgb,
+        None,
+        data_lines,
+        width=panel_width,
+        height=panel_height,
+    )
+    live_panel = _image_panel(
+        "LIVE OBSERVATION",
+        live_rgb,
+        None,
+        live_lines,
+        width=panel_width,
+        height=panel_height,
+    )
     frame = np.hstack((data_panel, live_panel))
 
     footer_h = 42
