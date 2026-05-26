@@ -500,10 +500,13 @@ def _open_layout_camera(args: argparse.Namespace):
 
     camera_device_id = args.camera_device_id
     if camera_device_id is None:
-        _log_step("Scanning RealSense device ids...")
+        _log_step("Scanning host USB RealSense device ids with GELLO camera code...")
         device_ids = get_device_ids()
         if not device_ids:
-            raise RuntimeError("No RealSense camera found. Use --no-layout-camera to compare robot state only.")
+            raise RuntimeError(
+                "No USB RealSense devices found on host machine. "
+                "Check the camera USB connection or pass --camera-device-id if known."
+            )
         camera_device_id = device_ids[0]
         print(f"Using first RealSense device for layout check: {camera_device_id}")
     _log_step(f"Opening RealSense camera: {camera_device_id}")
@@ -514,6 +517,12 @@ def _open_layout_camera(args: argparse.Namespace):
 
 def _close_layout_camera(camera) -> None:
     if camera is None:
+        return
+    if hasattr(camera, "close"):
+        try:
+            camera.close()
+        except Exception:
+            pass
         return
     if hasattr(camera, "_pipeline"):
         try:
