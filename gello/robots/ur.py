@@ -21,11 +21,11 @@ class URRobot(Robot):
 
         self.r_inter = rtde_receive.RTDEReceiveInterface(robot_ip)
         if not no_gripper:
-            # from gello.robots.robotiq_gripper import RobotiqGripper
+            # from gello.robots.robotiq_gripper import RobotiqGrippe
             from gello.robots.py_robotiq_gripper import RobotiqGripper
-            
+            print("connecting gripper")
             self.gripper = RobotiqGripper()
-            self.gripper.connect("/dev/ttyUSB0")
+            self.gripper.connect("/dev/ttyUSB1")
             print("gripper connected")
             # self.gripper.activate()
 

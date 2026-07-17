@@ -37,7 +37,7 @@ class Args:
     mock: bool = False
     verbose: bool = False
 
-    path_to_save: str = "~/bc_data"
+    path_to_save: str = "~/demo"
     scale: float = 1.0
     max_joint_delta: float = 0.1
     # Larger per-step delta for wrist rotation joints to make rotation follow faster
@@ -53,7 +53,7 @@ class Args:
     # Number of arm joints (gripper is excluded from delta clipping)
     arm_dofs: int = 6
     # Max joint delta per step when returning to start position (rad); smaller = slower
-    reset_joint_delta: float = 0.05
+    reset_joint_delta: float = 0.1
 
     # Save episodes asynchronously to keep teleop responsive
     async_save: bool = True

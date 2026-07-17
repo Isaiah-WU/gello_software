@@ -38,6 +38,14 @@ class Args:
     bimanual: bool = False
     verbose: bool = False
 
+    # policy agent (args.agent == "policy") options
+    server_host: str = "localhost"
+    server_port: int = 8000
+    prompt: str = ""
+    action_horizon: int = 10
+    camera_device_id: Optional[str] = None
+    wrist_camera_device_id: Optional[str] = None
+
     def __post_init__(self):
         if self.start_joints is not None:
             self.start_joints = np.array(self.start_joints)
@@ -171,7 +179,15 @@ def main(args):
                 "num_dofs": robot_client.num_dofs(),
             }
         elif args.agent == "policy":
-            raise NotImplementedError("add your imitation policy here if there is one")
+            agent_cfg = {
+                "_target_": "gello.agents.policy_agent.PolicyAgent",
+                "host": args.server_host,
+                "port": args.server_port,
+                "prompt": args.prompt,
+                "action_horizon": args.action_horizon,
+                "camera_device_id": args.camera_device_id,
+                "wrist_camera_device_id": args.wrist_camera_device_id,
+            }
         else:
             raise ValueError("Invalid agent name")
 
